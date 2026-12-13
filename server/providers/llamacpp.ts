@@ -76,7 +76,7 @@ export interface LlamacppKnobs {
   // Multimodal + memory knobs — also OPTIONAL emit-when-set.
   /**
    * Load the vision projector (`--mmproj`) paired with the model during the
-   * scan. Absent = on whenever a projector was found; `false` = never.
+   * scan. Opt-in: only `true` loads it; absent or `false` = never.
    */
   vision?: boolean;
   /**
@@ -346,7 +346,8 @@ export interface BuildLlamaServerArgvInput {
  *
  * Multimodal + memory tail (after the MTP pair, so every earlier argv stays
  * byte-identical): `--mmproj <path>` when discovery paired a projector and
- * `vision !== false`, then `--no-mmproj-offload` when `mmproj_offload ===
+ * `vision === true` (opt-in: a found projector alone never changes an
+ * existing model's launch nor its VRAM budget), then `--no-mmproj-offload` when `mmproj_offload ===
  * false`, then `--cache-ram N` when `cache_ram` is set.
  */
 export function buildLlamaServerArgv(input: BuildLlamaServerArgvInput): { args: string[] } {
@@ -388,7 +389,7 @@ export function buildLlamaServerArgv(input: BuildLlamaServerArgvInput): { args: 
   if (knobs.mtp > 0 && mtpCapable && knobs.parallel_slots === 1) {
     args.push('--spec-type', 'draft-mtp', '--spec-draft-n-max', String(knobs.mtp));
   }
-  if (mmprojPath && knobs.vision !== false) {
+  if (mmprojPath && knobs.vision === true) {
     args.push('--mmproj', mmprojPath);
     if (knobs.mmproj_offload === false) args.push('--no-mmproj-offload');
   }

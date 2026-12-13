@@ -953,8 +953,17 @@ ok('think splitter splits complete blocks and tolerates tags split across deltas
     assert.equal(plain.includes('--cache-ram'), false);
   });
 
+  ok('buildLlamaServerArgv: a paired projector stays unloaded unless vision is on (existing setups unchanged)', () => {
+    assert.deepEqual(buildLlamaServerArgv({ ...base, mmprojPath: 'C:\\m\\mmproj-BF16.gguf' }).args, plain);
+    assert.deepEqual(
+      buildLlamaServerArgv({ ...base, knobs: { ...base.knobs, mmproj_offload: false }, mmprojPath: 'p.gguf' }).args,
+      plain,
+      'placement alone never loads the projector',
+    );
+  });
+
   ok('buildLlamaServerArgv appends --mmproj (+ --no-mmproj-offload) and --cache-ram at the tail', () => {
-    const knobs = { ...base.knobs, mmproj_offload: false, cache_ram: 1024 };
+    const knobs = { ...base.knobs, vision: true, mmproj_offload: false, cache_ram: 1024 };
     const args = buildLlamaServerArgv({ ...base, knobs, mmprojPath: 'C:\\m\\Q\\mmproj-BF16.gguf' }).args;
     assert.deepEqual(args.slice(0, plain.length), plain, 'every earlier flag unchanged');
     assert.deepEqual(args.slice(plain.length), [
@@ -965,7 +974,7 @@ ok('think splitter splits complete blocks and tolerates tags split across deltas
   ok('buildLlamaServerArgv: vision=false drops the projector; mmproj_offload=true emits nothing extra', () => {
     const off = buildLlamaServerArgv({ ...base, knobs: { ...base.knobs, vision: false, mmproj_offload: false }, mmprojPath: 'p.gguf' }).args;
     assert.deepEqual(off, plain, 'no projector flags at all when vision is off');
-    const gpu = buildLlamaServerArgv({ ...base, knobs: { ...base.knobs, mmproj_offload: true }, mmprojPath: 'p.gguf' }).args;
+    const gpu = buildLlamaServerArgv({ ...base, knobs: { ...base.knobs, vision: true, mmproj_offload: true }, mmprojPath: 'p.gguf' }).args;
     assert.deepEqual(gpu.slice(plain.length), ['--mmproj', 'p.gguf']);
     const cacheOnly = buildLlamaServerArgv({ ...base, knobs: { ...base.knobs, cache_ram: 0 } }).args;
     assert.deepEqual(cacheOnly.slice(plain.length), ['--cache-ram', '0']);
