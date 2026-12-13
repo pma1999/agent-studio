@@ -44,7 +44,7 @@ export interface LlamaCppKnobBag {
   ubatch?: number;
   /** Reasoning template (`--reasoning-format`); 'auto' is never emitted. */
   reasoning_format?: LlamaCppReasoningFormat;
-  /** Load the paired vision projector (`--mmproj`); absent = on when one exists. */
+  /** Load the paired vision projector (`--mmproj`); absent = off (opt-in). */
   vision?: boolean;
   /** `false` = `--no-mmproj-offload` (projector on CPU); absent = server default (GPU). */
   mmproj_offload?: boolean;
@@ -527,9 +527,9 @@ export function deriveLaunchRows(options: {
     if (key === 'device' && effective.device !== 'cuda') {
       flag = null; // §4: --device CUDA0 only when device==='cuda'
     }
-    const projectorLoads = Boolean(mmprojPath) && effective.vision !== false;
+    const projectorLoads = Boolean(mmprojPath) && effective.vision === true;
     if (key === 'vision') {
-      // Discovery fact + knob: shown as on whenever a projector is paired.
+      // Discovery fact + opt-in knob: a found projector loads only when on.
       flag = projectorLoads ? '--mmproj' : null;
     } else if (key === 'mmproj_offload') {
       flag = projectorLoads && effective.mmproj_offload === false ? '--no-mmproj-offload' : null;
@@ -556,7 +556,7 @@ export function deriveLaunchRows(options: {
 
     let value = rawValue === undefined ? '—' : formatKnobValue(key, rawValue);
     if (key === 'vision') {
-      value = !mmprojPath ? 'no projector found' : projectorLoads ? 'on' : 'off';
+      value = !mmprojPath ? 'no projector found' : projectorLoads ? 'on' : effective.vision === false ? 'off' : 'off (projector found)';
     } else if (key === 'mmproj_offload' && rawValue === undefined) {
       value = projectorLoads ? 'true (server default)' : '—';
     }

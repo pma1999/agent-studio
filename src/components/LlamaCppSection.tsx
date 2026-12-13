@@ -95,7 +95,7 @@ const REASONING_BUDGET_OPTIONS = [-1, 0, 512, 1024, 2048, 4096, 8192];
 
 /** Multimodal tri-state knobs: blank = unset (inherit / server default). */
 const TRISTATE_KNOBS: Array<{ key: 'vision' | 'mmproj_offload'; label: string; on: string; off: string; unset: string }> = [
-  { key: 'vision', label: 'Vision projector (mmproj)', on: 'on', off: 'off', unset: 'auto (on when found)' },
+  { key: 'vision', label: 'Vision projector (mmproj)', on: 'on', off: 'off', unset: 'off (default)' },
   { key: 'mmproj_offload', label: 'Projector runs on', on: 'GPU', off: 'CPU (saves VRAM)', unset: 'server default (GPU)' },
 ];
 
@@ -901,7 +901,7 @@ export function LlamaCppSection() {
       />
       <div style={{ fontSize: '0.6875rem', color: 'var(--text-muted)', marginTop: '-8px', lineHeight: 1.5 }}>
         Subfolders are scanned too (up to 3 levels), so a Hugging Face download folder works as-is.
-        A <code>mmproj-*.gguf</code> next to a model — or one folder up — is loaded automatically for image input.
+        A <code>mmproj-*.gguf</code> next to a model — or one folder up — is detected; set Vision projector to on to load it for image input.
       </div>
       <div style={knobGridStyle()}>
         <Input

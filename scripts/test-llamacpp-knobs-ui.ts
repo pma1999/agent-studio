@@ -34,8 +34,15 @@ const rowsFor = (overrides: Record<string, unknown>, mmprojPath: string | null) 
     }).map((row) => [row.key, row]),
   );
 
-ok('preview: paired projector shows on with --mmproj; GPU placement is the server default', () => {
+ok('preview: a paired projector stays off until vision is turned on', () => {
   const rows = rowsFor({}, 'C:\\m\\mmproj-BF16.gguf');
+  assert.equal(rows.vision.value, 'off (projector found)');
+  assert.equal(rows.vision.flag, null);
+  assert.equal(rows.mmproj_offload.flag, null);
+});
+
+ok('preview: vision on shows --mmproj; GPU placement is the server default', () => {
+  const rows = rowsFor({ vision: true }, 'C:\\m\\mmproj-BF16.gguf');
   assert.equal(rows.vision.value, 'on');
   assert.equal(rows.vision.flag, '--mmproj');
   assert.equal(rows.mmproj_offload.flag, null);
@@ -44,7 +51,7 @@ ok('preview: paired projector shows on with --mmproj; GPU placement is the serve
 });
 
 ok('preview: CPU placement and cache_ram surface their flags', () => {
-  const rows = rowsFor({ mmproj_offload: false, cache_ram: 1024 }, 'C:\\m\\mmproj-BF16.gguf');
+  const rows = rowsFor({ vision: true, mmproj_offload: false, cache_ram: 1024 }, 'C:\\m\\mmproj-BF16.gguf');
   assert.equal(rows.mmproj_offload.flag, '--no-mmproj-offload');
   assert.equal(rows.cache_ram.flag, '--cache-ram');
   assert.equal(rows.cache_ram.value, '1024');
