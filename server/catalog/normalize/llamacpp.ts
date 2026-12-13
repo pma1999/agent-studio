@@ -37,8 +37,17 @@ export function llamacppReasoningFromProps(props: LlamaServerProps | null | unde
   const gradedByTemplate = props.chat_template_caps?.supports_reasoning_effort === true;
   const toggleByTemplate = template.includes('enable_thinking');
   if (gradedByTemplate) {
+    const probed = probedEffortLevels(props.chat_template_caps);
     return capabilityFromControls(
-      { toggle: toggleByTemplate, effortValues: ['none', ...REASONING_EFFORT_ORDER], budget: null, levelsSource: 'host' },
+      {
+        toggle: toggleByTemplate,
+        // llama.cpp probes which efforts the template accepts; a template that
+        // rejects one fails the whole request (HTTP 400), so only offer those.
+        // Older servers do not report the probe: offer the full vocabulary.
+        effortValues: probed ?? ['none', ...REASONING_EFFORT_ORDER],
+        budget: null,
+        levelsSource: 'host',
+      },
       LLAMACPP_WIRE,
     );
   }
@@ -55,6 +64,20 @@ export interface LlamacppScanEntry {
   sizeBytes?: number;
   shards: number;
   mtpCapable: boolean;
+  mmprojPath?: string;
+}
+
+/**
+ * `chat_template_caps.reasoning_effort_levels` (newer llama-server): the
+ * efforts the template renders without raising. Kept in canonical order and
+ * restricted to the shared vocabulary; null when absent or unusable.
+ */
+function probedEffortLevels(caps: Record<string, unknown> | undefined): string[] | null {
+  const raw = caps?.reasoning_effort_levels;
+  if (!Array.isArray(raw)) return null;
+  const accepted = new Set(raw.filter((value): value is string => typeof value === 'string'));
+  const levels = REASONING_EFFORT_ORDER.filter((level) => accepted.has(level));
+  return levels.length > 0 ? levels : null;
 }
 
 export function llamacppCatalogModel(
@@ -85,6 +108,7 @@ export function llamacppCatalogModel(
       sizeBytes: entry.sizeBytes ?? null,
       shards: entry.shards,
       mtpCapable: entry.mtpCapable,
+      mmprojPath: entry.mmprojPath ?? null,
       loaded,
     },
   };

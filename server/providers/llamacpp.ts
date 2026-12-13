@@ -73,6 +73,19 @@ export interface LlamacppKnobs {
    * ('auto' == the server default, so argv stays byte-identical to absent).
    */
   reasoning_format?: LlamacppReasoningFormat;
+  // Multimodal + memory knobs — also OPTIONAL emit-when-set.
+  /**
+   * Load the vision projector (`--mmproj`) paired with the model during the
+   * scan. Absent = on whenever a projector was found; `false` = never.
+   */
+  vision?: boolean;
+  /**
+   * Where the projector runs. Absent = llama-server default (GPU);
+   * `false` = `--no-mmproj-offload` (CPU, frees VRAM for context).
+   */
+  mmproj_offload?: boolean;
+  /** Prompt-cache RAM ceiling in MiB (`--cache-ram`; -1 = no limit, 0 = off). */
+  cache_ram?: number;
 }
 
 export type LlamacppKnobOverrides = Partial<LlamacppKnobs>;
@@ -131,6 +144,9 @@ export const KNOB_OVERRIDE_SCHEMA = z
     logical_batch: intSchema(1),
     ubatch: intSchema(1),
     reasoning_format: z.enum(LLAMACPP_REASONING_FORMATS),
+    vision: z.boolean(),
+    mmproj_offload: z.boolean(),
+    cache_ram: intSchema(-1),
   })
   .strict()
   .partial();
@@ -303,6 +319,8 @@ export interface BuildLlamaServerArgvInput {
   knobs: LlamacppKnobs;
   /** Whether the model file ships an MTP head (case-insensitive name match). */
   mtpCapable: boolean;
+  /** Vision projector paired with the model by discovery, when one exists. */
+  mmprojPath?: string | null;
 }
 
 /**
@@ -325,9 +343,14 @@ export interface BuildLlamaServerArgvInput {
  * §4 Increment 2c: logical_batch/ubatch/reasoning_format are OPTIONAL
  * emit-when-set knobs — absent keys (and reasoning_format 'auto') keep the
  * argv BYTE-IDENTICAL to the pre-amendment builder.
+ *
+ * Multimodal + memory tail (after the MTP pair, so every earlier argv stays
+ * byte-identical): `--mmproj <path>` when discovery paired a projector and
+ * `vision !== false`, then `--no-mmproj-offload` when `mmproj_offload ===
+ * false`, then `--cache-ram N` when `cache_ram` is set.
  */
 export function buildLlamaServerArgv(input: BuildLlamaServerArgvInput): { args: string[] } {
-  const { modelPath, modelKey, port, knobs, mtpCapable } = input;
+  const { modelPath, modelKey, port, knobs, mtpCapable, mmprojPath } = input;
   const args: string[] = [
     '--model', modelPath,
     '--alias', modelKey,
@@ -365,6 +388,13 @@ export function buildLlamaServerArgv(input: BuildLlamaServerArgvInput): { args: 
   if (knobs.mtp > 0 && mtpCapable && knobs.parallel_slots === 1) {
     args.push('--spec-type', 'draft-mtp', '--spec-draft-n-max', String(knobs.mtp));
   }
+  if (mmprojPath && knobs.vision !== false) {
+    args.push('--mmproj', mmprojPath);
+    if (knobs.mmproj_offload === false) args.push('--no-mmproj-offload');
+  }
+  if (knobs.cache_ram !== undefined) {
+    args.push('--cache-ram', String(knobs.cache_ram));
+  }
   return { args };
 }
 
@@ -377,6 +407,87 @@ const SHARD_SUFFIX_RE = /-(\d{5})-of-(\d{5})\.gguf$/i;
 
 const GGUF_EXTENSION_RE = /\.gguf$/i;
 const MTP_NAME_RE = /mtp/i;
+const MMPROJ_NAME_RE = /^mmproj/i;
+
+/** True for a vision projector file name (`mmproj*.gguf`, case-insensitive). */
+export function isMmprojName(name: string): boolean {
+  return MMPROJ_NAME_RE.test(name) && GGUF_EXTENSION_RE.test(name);
+}
+
+/** Folder part of an agent-host path; both separators (the agent may be Windows). */
+function parentDir(filePath: string): string {
+  const cut = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'));
+  return cut > 0 ? filePath.slice(0, cut) : '';
+}
+
+/** Case-insensitive, separator-agnostic folder identity. */
+function dirIdentity(dir: string): string {
+  return dir.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+}
+
+/** BF16 keeps the projector's native precision; then F16, F32, anything else. */
+function projectorRank(name: string): number {
+  const lower = name.toLowerCase();
+  if (lower.includes('bf16')) return 0;
+  if (lower.includes('f16')) return 1;
+  if (lower.includes('f32')) return 2;
+  return 3;
+}
+
+/** Lowercase alphanumerics only: `Qwen4-35B_A3B` and `qwen4 35b a3b` compare equal. */
+function looseName(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+const PROJECTOR_NOISE_RE = /(?:^|[-_. ])(?:mmproj|model|b?f16|f32|fp16|fp32|q\d\w*)(?=$|[-_. ])/gi;
+
+/**
+ * Whether projector `projector` plausibly belongs to model `modelName`: its
+ * own name minus `mmproj`/precision tokens is part of the model name
+ * (`mmproj-a-vl-f16` ↔ `a-vl`), or — for a nameless `mmproj-BF16` — its
+ * folder is the model's repo (`Qwen4-35B-A3B-GGUF` ↔ `Qwen4-35B-A3B-…`).
+ */
+function projectorNamesModel(projector: RawScanEntry, modelName: string): boolean {
+  const model = looseName(modelName);
+  const stem = looseName(projector.name.replace(GGUF_EXTENSION_RE, '').replace(PROJECTOR_NOISE_RE, ' '));
+  if (stem) return model.includes(stem);
+  const folder = parentDir(projector.path);
+  const repo = looseName(folder.slice(Math.max(folder.lastIndexOf('/'), folder.lastIndexOf('\\')) + 1).replace(/[-_. ]?gguf$/i, ''));
+  return repo.length > 0 && model.startsWith(repo);
+}
+
+/**
+ * Picks the projector for a model at `modelPath`: same folder first, then the
+ * parent folder; inside a folder the best-ranked precision, ties by name.
+ * A folder that several models could draw from (`modelPaths`: every model of
+ * the scan) is ambiguous, so there only a projector that names the model —
+ * or sits in that model's repo folder — is paired: a stray projector must
+ * never break an unrelated text model that used to load.
+ */
+export function pickProjectorFor(
+  modelPath: string,
+  projectors: RawScanEntry[],
+  modelPaths: string[] = [modelPath],
+): string | undefined {
+  const own = parentDir(modelPath);
+  const modelName = modelPath.slice(Math.max(modelPath.lastIndexOf('/'), modelPath.lastIndexOf('\\')) + 1);
+  for (const dir of [own, parentDir(own)]) {
+    if (!dir) continue;
+    const id = dirIdentity(dir);
+    let candidates = projectors.filter((projector) => dirIdentity(parentDir(projector.path)) === id);
+    if (candidates.length === 0) continue;
+    const claimants = modelPaths.filter((path) => {
+      const folder = parentDir(path);
+      return dirIdentity(folder) === id || dirIdentity(parentDir(folder)) === id;
+    });
+    if (claimants.length > 1) {
+      candidates = candidates.filter((projector) => projectorNamesModel(projector, modelName));
+    }
+    candidates.sort((a, b) => projectorRank(a.name) - projectorRank(b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    if (candidates.length > 0) return candidates[0].path;
+  }
+  return undefined;
+}
 
 /** One collapsed logical model as surfaced by discovery/catalog consumers. */
 export interface LlamacppModelEntry {
@@ -390,6 +501,12 @@ export interface LlamacppModelEntry {
   shards: number;
   /** Case-insensitive 'mtp' anywhere in the representative's file name. */
   mtpCapable: boolean;
+  /**
+   * Vision projector (`mmproj*.gguf`) paired with this model: one in the
+   * model's own folder wins, else one in the parent folder (the Hugging Face
+   * layout `repo/mmproj-*.gguf` + `repo/<quant>/model-*.gguf`). Absent = none.
+   */
+  mmprojPath?: string;
 }
 
 interface RawScanEntry {
@@ -412,24 +529,29 @@ function keyFromName(name: string): string {
 /**
  * Collapses agent scan entries into logical models.
  *
- * Entries matching `-\d{5}-of-\d{5}.gguf` group by their shared prefix and
- * collapse onto the `-00001-` shard (lowest shard number when 00001 is
- * absent — e.g. an orphan `-00002-of-…` set still loads by its only member).
- * Non-shard files pass through untouched. mmproj projectors are excluded
- * agent-side but tolerated here (they surface as ordinary single entries).
- * First-appearance order is preserved; empty input yields empty output.
+ * Entries matching `-\d{5}-of-\d{5}.gguf` group by their shared prefix (per
+ * folder: the agent scans subfolders) and collapse onto the `-00001-` shard
+ * (lowest shard number when 00001 is absent — e.g. an orphan `-00002-of-…`
+ * set still loads by its only member). Non-shard files pass through
+ * untouched. Vision projectors (`mmproj*.gguf`) are never models: they are
+ * paired onto the models they serve (`mmprojPath`, see pickProjectorFor).
+ * A key that already appeared (same file name in another folder) is dropped
+ * so `llamacpp:<key>` stays unambiguous. First-appearance order is
+ * preserved; empty input yields empty output.
  */
 export function collapseShardEntries(entries: Array<RawScanEntry>): LlamacppModelEntry[] {
   const groups = new Map<string, ShardGroup>();
   const order: Array<{ kind: 'single'; entry: RawScanEntry } | { kind: 'group'; base: string }> = [];
+  const projectors = entries.filter((entry) => isMmprojName(entry.name));
 
   for (const entry of entries) {
+    if (isMmprojName(entry.name)) continue;
     const match = entry.name.match(SHARD_SUFFIX_RE);
     if (!match || match.index === undefined) {
       order.push({ kind: 'single', entry });
       continue;
     }
-    const base = entry.name.slice(0, match.index);
+    const base = `${dirIdentity(parentDir(entry.path))}\u0000${entry.name.slice(0, match.index)}`;
     const shardNumber = Number.parseInt(match[1], 10);
     let group = groups.get(base);
     if (!group) {
@@ -447,14 +569,17 @@ export function collapseShardEntries(entries: Array<RawScanEntry>): LlamacppMode
     }
   }
 
-  return order.map((item) => {
+  const modelPaths = order.map((item) => (item.kind === 'single' ? item.entry.path : groups.get(item.base)!.representative.path));
+  const models = order.map((item): LlamacppModelEntry => {
     if (item.kind === 'single') {
+      const mmprojPath = pickProjectorFor(item.entry.path, projectors, modelPaths);
       return {
         key: keyFromName(item.entry.name),
         path: item.entry.path,
         ...(item.entry.sizeBytes !== undefined ? { sizeBytes: item.entry.sizeBytes } : {}),
         shards: 1,
         mtpCapable: MTP_NAME_RE.test(item.entry.name),
+        ...(mmprojPath ? { mmprojPath } : {}),
       };
     }
     const group = groups.get(item.base)!;
@@ -462,13 +587,21 @@ export function collapseShardEntries(entries: Array<RawScanEntry>): LlamacppMode
     const totalSize = sized.length > 0
       ? sized.reduce((sum, member) => sum + (member.sizeBytes ?? 0), 0)
       : undefined;
+    const mmprojPath = pickProjectorFor(group.representative.path, projectors, modelPaths);
     return {
       key: keyFromName(group.representative.name),
       path: group.representative.path,
       ...(totalSize !== undefined ? { sizeBytes: totalSize } : {}),
       shards: group.members.length,
       mtpCapable: MTP_NAME_RE.test(group.representative.name),
+      ...(mmprojPath ? { mmprojPath } : {}),
     };
+  });
+  const seen = new Set<string>();
+  return models.filter((model) => {
+    if (seen.has(model.key)) return false;
+    seen.add(model.key);
+    return true;
   });
 }
 

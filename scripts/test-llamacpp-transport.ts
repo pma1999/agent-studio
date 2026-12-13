@@ -47,6 +47,7 @@ const { registerAgentConnection, unregisterAgentConnection, getAgentCapabilities
 );
 const {
   computePendingRestart,
+  cachedProjectorFor,
   ensureLlamacppRunning,
   getLlamacppStatus,
   getLastLaunchArgs,
@@ -1117,6 +1118,63 @@ try {
           'swap ALWAYS stops before spawning',
         );
         assert.ok(usageEntry(userId, 'Plain-00001-of-00002'));
+        conn.close();
+      }
+
+      // (e2) Vision projector found by the scan ⇒ spawned with --mmproj;
+      // the per-model vision=false override drops it again.
+      {
+        const userId = await makeModelUser('t2-ensure-mmproj');
+        const projector = `${MODELS_DIR}\\mmproj-Plain-BF16.gguf`; // names its model: the flat folder holds others
+        const conn = connect(userId, {
+          capabilities: ['llamacpp'],
+          onLlamacpp: (message) => {
+            if (message.type === 'llamacpp_scan_request') {
+              conn.receive({
+                type: 'llamacpp_scan_response',
+                requestId: String(message.requestId),
+                ok: true,
+                entries: [...ENTRIES, { path: projector, name: 'mmproj-Plain-BF16.gguf', sizeBytes: 5 }],
+                truncated: false,
+              });
+              return;
+            }
+            standardLlamacppResponder(() => conn)(message);
+          },
+        });
+
+        const outcome = await ensureLlamacppRunning(userId, 'Plain-00001-of-00002');
+        assert.equal(outcome.running, true);
+        const spawned = llamacppSent(conn, 'llamacpp_spawn')[0].args as string[];
+        assert.equal(spawned[spawned.indexOf('--mmproj') + 1], projector, 'paired projector reaches argv');
+        const models = await listLlamacppModels(userId, { force: true });
+        assert.equal(models.some((m) => m.key.startsWith('mmproj')), false, 'projector is never a model');
+
+        // Running with the projector + persisted stack unchanged ⇒ no restart chip.
+        let config = resolveLlamacppConfig(userId);
+        assert.equal(computePendingRestart({ running: true, runningArgs: spawned, config }), false);
+        // vision=false persisted for this model ⇒ candidate drops --mmproj ⇒ chip.
+        insertSetting(userId, 'llamacpp_model_overrides', JSON.stringify({ 'Plain-00001-of-00002': { vision: false } }));
+        config = resolveLlamacppConfig(userId);
+        assert.equal(computePendingRestart({ running: true, runningArgs: spawned, config }), true);
+
+        // The reverse: running WITHOUT the projector (vision was off), vision
+        // turned back on ⇒ the chip must appear. The running argv cannot tell
+        // which projector would load; the scan cache can.
+        const withoutProjector = spawned.filter((arg, index) => arg !== '--mmproj' && spawned[index - 1] !== '--mmproj');
+        db.prepare('DELETE FROM settings WHERE user_id = ? AND key = ?').run(userId, 'llamacpp_model_overrides');
+        config = resolveLlamacppConfig(userId);
+        assert.equal(cachedProjectorFor(userId, 'Plain-00001-of-00002'), projector, 'scan cache knows the projector');
+        assert.equal(cachedProjectorFor(userId, 'Nope'), undefined, 'unknown model => unknown');
+        assert.equal(
+          computePendingRestart({ running: true, runningArgs: withoutProjector, config, projectorPath: projector }),
+          true,
+          're-enabling vision while running without it raises the chip',
+        );
+        assert.equal(
+          computePendingRestart({ running: true, runningArgs: spawned, config, projectorPath: projector }),
+          false,
+        );
         conn.close();
       }
 

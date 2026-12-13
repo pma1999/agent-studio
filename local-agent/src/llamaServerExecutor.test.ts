@@ -41,6 +41,7 @@ import {
   createLlamaServerExecutor,
   LLAMACPP_RING_BUFFER_BYTES,
   SCAN_ENTRY_CAP,
+  SCAN_MAX_DEPTH,
   type LlamaServerExecutorOptions,
 } from './llamaServerExecutor.js';
 import type { MinimalChildProcess } from './commandExecutor.js';
@@ -243,12 +244,18 @@ async function main() {
     const child = children[0];
     executor.handleLlamacppStop({ type: 'llamacpp_stop', requestId: 'c2', pid: child.pid!, graceMs: 20 });
     assert.deepEqual(child.kills, ['SIGTERM'], 'posix soft stop sends SIGTERM first');
+    await waitFor(() => child.kills.includes('SIGKILL'), 'SIGKILL sent after grace');
+    // The answer waits for the real death: a status read right after the
+    // response must never still see the dying child.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(findSent(sent, 'llamacpp_stop_response').length, 0, 'no stop response while the child is still alive');
+    child.emitClose(null); // SIGKILL takes the child down (exitCode stays null)
     await waitFor(() => findSent(sent, 'llamacpp_stop_response').length > 0, 'posix stop response');
     const stop = findSent(sent, 'llamacpp_stop_response').at(-1)!;
     assert.equal(stop.ok, true);
     assert.equal(stop.forced, true, 'SIGKILL escalation must mark forced:true');
-    assert.ok(child.kills.includes('SIGKILL'), 'SIGKILL sent after grace');
-    child.emitClose(null); // SIGKILL takes the child down (exitCode stays null)
+    executor.handleLlamacppStatus({ type: 'llamacpp_status_request', requestId: 'c3' });
+    assert.equal(findSent(sent, 'llamacpp_status_response').at(-1)!.running, false, 'stopped means gone');
     await waitFor(() => findSent(sent, 'llamacpp_exited').length > 0, 'posix exited push');
     assert.equal(findSent(sent, 'llamacpp_exited').at(-1)!.terminatedByAgent, true);
     console.log('(c) posix SIGTERM→SIGKILL grace sequencing with forced:true: OK');
@@ -267,13 +274,32 @@ async function main() {
       args: ['/pid', pidArg],
       options: { shell: false, windowsHide: true },
     }, 'win32 soft kill runs taskkill /pid P first');
-    await waitFor(() => findSent(sent, 'llamacpp_stop_response').length > 0, 'win32 stop response', 5000);
+    await waitFor(() => spawnCalls.length >= 3, 'win32 hard kill', 5000);
+    assert.deepEqual(spawnCalls[2]?.args, ['/pid', pidArg, '/t', '/f'], 'hard tree kill follows grace');
+    // Regression: the reply used to go out right after `/t /f`, while the
+    // child was still alive — a restart then reused the dying server.
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(findSent(sent, 'llamacpp_stop_response').length, 0, 'no stop response before the tree kill lands');
+    child.emitClose(null); // the hard kill takes the child down
+    await waitFor(() => findSent(sent, 'llamacpp_stop_response').length > 0, 'win32 stop response', 2000);
     const stop = findSent(sent, 'llamacpp_stop_response').at(-1)!;
     assert.equal(stop.forced, true);
-    assert.deepEqual(spawnCalls[2]?.args, ['/pid', pidArg, '/t', '/f'], 'hard tree kill follows grace');
-    child.emitClose(null); // the hard kill takes the child down
+    assert.equal(findSent(sent, 'llamacpp_stop_response').length, 1, 'exactly one stop response');
+    executor.handleLlamacppStatus({ type: 'llamacpp_status_request', requestId: 'd2s' });
+    assert.equal(findSent(sent, 'llamacpp_status_response').at(-1)!.running, false, 'stopped means gone');
     await waitFor(() => findSent(sent, 'llamacpp_exited').length > 0, 'win32 exited push');
     assert.equal(findSent(sent, 'llamacpp_exited').at(-1)!.terminatedByAgent, true);
+
+    // A child that survives even the hard kill: the reply is bounded by
+    // hardKillWaitMs (honest forced:true; the backend's spawn then refuses).
+    const { executor: exec3, sent: sent3, children: kids3 } = makeHarness({ hardKillWaitMs: 40 });
+    exec3.handleLlamacppSpawn(spawnMsg({ requestId: 'd5' }));
+    exec3.handleLlamacppStop({ type: 'llamacpp_stop', requestId: 'd6', pid: kids3[0].pid!, graceMs: 10 });
+    await waitFor(() => findSent(sent3, 'llamacpp_stop_response').length > 0, 'bounded stop response', 2000);
+    assert.equal(findSent(sent3, 'llamacpp_stop_response').at(-1)!.forced, true);
+    kids3[0].emitClose(null); // late death must not answer the same stop twice
+    await waitFor(() => findSent(sent3, 'llamacpp_exited').length > 0, 'late exited push');
+    assert.equal(findSent(sent3, 'llamacpp_stop_response').length, 1, 'late death sends no second stop response');
 
     // Child dies during grace window → prompt forced:false, no hard kill.
     const { executor: exec2, sent: sent2, spawnCalls: calls2, children: kids2 } = makeHarness();
@@ -389,9 +415,13 @@ async function main() {
     executor.handleLlamacppScan({ type: 'llamacpp_scan_request', requestId: 'h1', dir });
     const scan = findSent(sent, 'llamacpp_scan_response').at(-1)! as ScanResponse;
     assert.equal(scan.ok, true);
+    // Projectors are listed (the backend pairs them with models); the
+    // `sub.gguf_dir` folder is descended into but holds nothing.
     assert.deepEqual(scan.entries, [
+      { path: path.join(dir, 'MMproj-other.gguf'), name: 'MMproj-other.gguf', sizeBytes: 10 },
       { path: path.join(dir, 'N.GGUF'), name: 'N.GGUF', sizeBytes: 1 },
       { path: path.join(dir, 'm.gguf'), name: 'm.gguf', sizeBytes: 5 },
+      { path: path.join(dir, 'mmproj-f16.gguf'), name: 'mmproj-f16.gguf', sizeBytes: 10 },
     ]);
     assert.notEqual(scan.truncated, true);
 
@@ -416,7 +446,41 @@ async function main() {
     assert.equal(capped.truncated, true, 'truncation flag set past the cap');
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(bigDir, { recursive: true, force: true });
-    console.log('(h) scan filter (.GGUF/mmproj/non-recursive) + 2000-entry truncation: OK');
+    console.log('(h) scan filter (.GGUF incl. mmproj, folders never listed) + 2000-entry truncation: OK');
+  }
+
+  // (h2) Subfolder scan: Hugging Face layout, depth bound, dot-folders skipped.
+  {
+    const { executor, sent } = makeHarness();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'llamacpp-scan-tree-'));
+    const repo = path.join(root, 'Qwen4-35B-A3B-GGUF');
+    const quant = path.join(repo, 'UD-Q4_K_XL');
+    fs.mkdirSync(quant, { recursive: true });
+    fs.writeFileSync(path.join(root, 'top.gguf'), 't');
+    fs.writeFileSync(path.join(repo, 'mmproj-BF16.gguf'), 'pp');
+    fs.writeFileSync(path.join(quant, 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'), 'aaa');
+    fs.writeFileSync(path.join(quant, 'Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf'), 'bbbb');
+    fs.mkdirSync(path.join(root, '.cache'));
+    fs.writeFileSync(path.join(root, '.cache', 'hidden.gguf'), 'h');
+    const level3 = path.join(root, 'a', 'b', 'c');
+    fs.mkdirSync(path.join(level3, 'd'), { recursive: true });
+    fs.writeFileSync(path.join(level3, 'depth3.gguf'), '3');
+    fs.writeFileSync(path.join(level3, 'd', 'depth4.gguf'), '4');
+
+    executor.handleLlamacppScan({ type: 'llamacpp_scan_request', requestId: 'h5', dir: root });
+    const scan = findSent(sent, 'llamacpp_scan_response').at(-1)! as ScanResponse;
+    assert.equal(scan.ok, true);
+    assert.deepEqual(scan.entries!.map((entry) => path.relative(root, entry.path)), [
+      'top.gguf',
+      path.join('Qwen4-35B-A3B-GGUF', 'mmproj-BF16.gguf'),
+      path.join('Qwen4-35B-A3B-GGUF', 'UD-Q4_K_XL', 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'),
+      path.join('Qwen4-35B-A3B-GGUF', 'UD-Q4_K_XL', 'Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf'),
+      path.join('a', 'b', 'c', 'depth3.gguf'),
+    ], 'breadth-first, name-sorted, depth <= SCAN_MAX_DEPTH, dot-folders skipped');
+    assert.equal(SCAN_MAX_DEPTH, 3);
+    assert.notEqual(scan.truncated, true);
+    fs.rmSync(root, { recursive: true, force: true });
+    console.log('(h2) subfolder scan (HF layout, depth bound, dot-folders skipped): OK');
   }
 
   // (i) handleDisconnect: hard tree kill + single agent-terminated push.
@@ -443,6 +507,31 @@ async function main() {
     assert.equal(findSent(sent, 'llamacpp_spawn_response').at(-1)!.ok, true);
     children[1].emitClose(0);
     console.log('(i) handleDisconnect hard-kills tracked child + terminatedByAgent once: OK');
+  }
+
+  // (i2) A child dropped by a disconnect that dies late never answers, nor
+  //      marks, the stop of the newer child spawned after reconnecting.
+  {
+    const { executor, sent, children } = makeHarness();
+    executor.handleLlamacppSpawn(spawnMsg({ requestId: 'i2-a' }));
+    executor.handleDisconnect(); // A dropped; its tree kill is still landing
+    executor.handleLlamacppSpawn(spawnMsg({ requestId: 'i2-b' }));
+    assert.equal(findSent(sent, 'llamacpp_spawn_response').at(-1)!.ok, true, 'B spawns after the disconnect');
+    const a = children[0];
+    const b = children.at(-1)!; // children[1] is the disconnect's taskkill
+    executor.handleLlamacppStop({ type: 'llamacpp_stop', requestId: 'i2-stop', pid: b.pid!, graceMs: 10_000 });
+    a.emitClose(null); // A's late death
+    await waitFor(() => findSent(sent, 'llamacpp_exited').length > 0, 'A exited push');
+    const aExit = findSent(sent, 'llamacpp_exited').at(-1)!;
+    assert.equal(aExit.pid, a.pid);
+    assert.equal(aExit.terminatedByAgent, true, 'the disconnect killed A');
+    assert.equal(findSent(sent, 'llamacpp_stop_response').length, 0, "A's death does not answer B's stop");
+    executor.handleLlamacppStatus({ type: 'llamacpp_status_request', requestId: 'i2-s' });
+    assert.equal(findSent(sent, 'llamacpp_status_response').at(-1)!.pid, b.pid, 'B is still tracked');
+    b.emitClose(0);
+    await waitFor(() => findSent(sent, 'llamacpp_stop_response').length > 0, "B's stop answered by B's death");
+    assert.equal(findSent(sent, 'llamacpp_exited').at(-1)!.terminatedByAgent, true, 'B was stopped by the agent');
+    console.log('(i2) late death of a disconnected child stays out of the newer child\'s stop: OK');
   }
 
   // (j) Synchronous spawn failure → ok:false, nothing tracked.

@@ -949,6 +949,16 @@ interface ScanResponsePayload {
 
 const catalogCache = new Map<string, { entries: LlamacppModelEntry[]; timestamp: number }>();
 
+/**
+ * The projector the last scan paired with `modelKey` (null = none), without
+ * scanning; undefined when that model is not in the cached scan.
+ */
+export function cachedProjectorFor(userId: string, modelKey: string | null | undefined): string | null | undefined {
+  if (!modelKey) return undefined;
+  const entry = catalogCache.get(userId)?.entries.find((candidate) => candidate.key === modelKey);
+  return entry ? entry.mmprojPath ?? null : undefined;
+}
+
 export async function listLlamacppModels(
   userId: string,
   opts: { force?: boolean; nowMs?: number } = {},
@@ -1075,6 +1085,11 @@ export function computePendingRestart(opts: {
   running: boolean;
   runningArgs: string[] | null;
   config: LlamacppResolvedConfig;
+  /**
+   * The projector a fresh start would pair (from the scan cache); undefined =
+   * unknown, so the running argv's own `--mmproj` is assumed unchanged.
+   */
+  projectorPath?: string | null;
 }): boolean {
   if (!opts.running) return false;
   const runningArgs = opts.runningArgs;
@@ -1084,12 +1099,19 @@ export function computePendingRestart(opts: {
   if (!modelPath || !modelKey) return false; // unknown argv ⇒ false
   const basename = modelPath.split(/[/\\]/).pop() ?? '';
   const mtpCapable = /mtp/i.test(basename);
+  // The projector is a discovery fact, not a setting: prefer what the last
+  // scan paired (so re-enabling vision shows the chip), else the running one.
+  const mmprojPath = opts.projectorPath !== undefined
+    ? opts.projectorPath
+    : valueAfterFlag(runningArgs, '--mmproj');
   const knobs = mergeKnobLayers(
     opts.config.knobs,
     opts.config.presets[opts.config.activePreset],
     opts.config.overrides[modelKey],
   );
-  const candidate = buildLlamaServerArgv({ modelPath, modelKey, port: opts.config.port, knobs, mtpCapable }).args;
+  const candidate = buildLlamaServerArgv({
+    modelPath, modelKey, port: opts.config.port, knobs, mtpCapable, mmprojPath,
+  }).args;
   return candidate.length !== runningArgs.length || candidate.some((arg, index) => arg !== runningArgs[index]);
 }
 
@@ -1149,6 +1171,7 @@ function statusPayloadFromTracked(
       running: tracked?.running ?? false,
       runningArgs: tracked?.argv ?? null,
       config: resolveLlamacppConfig(userId),
+      projectorPath: cachedProjectorFor(userId, tracked?.modelKey),
     }),
   };
 }
@@ -1212,6 +1235,7 @@ export async function getLlamacppStatus(userId: string): Promise<LlamacppStatusP
         running: status.running,
         runningArgs: status.args ?? null,
         config: resolveLlamacppConfig(userId),
+        projectorPath: cachedProjectorFor(userId, valueAfterFlag(status.args, '--alias')),
       }),
     };
   } catch {
@@ -1331,6 +1355,7 @@ export async function ensureLlamacppRunning(
       port: config.port,
       knobs,
       mtpCapable: entry.mtpCapable,
+      mmprojPath: entry.mmprojPath ?? null,
     });
 
     const status = await requestTrackedStatus(userId);

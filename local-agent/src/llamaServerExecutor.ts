@@ -17,7 +17,8 @@
  * Bounded memory (§2): a single 64 KiB ring buffer of merged stdout+stderr is
  * kept from spawn (`llamacpp_logs_request` responses never exceed their
  * maxBytes), plus a small stderr-only tail carried on the one-shot
- * `llamacpp_exited` push. Directory scans are capped at 2000 entries.
+ * `llamacpp_exited` push. Directory scans are capped at 2000 entries, descend
+ * at most SCAN_MAX_DEPTH folder levels and visit at most SCAN_DIR_CAP folders.
  *
  * Kill semantics (§2, binding):
  * - stop: win32 soft `taskkill /pid P` → wait ≤ graceMs → still alive ⇒
@@ -44,6 +45,13 @@ import type {
 export const LLAMACPP_RING_BUFFER_BYTES = 64 * 1024;
 /** Hard cap on `.gguf` entries returned per scan (global-constraints.md §2). */
 export const SCAN_ENTRY_CAP = 2000;
+/**
+ * Subfolder levels below the models directory that are scanned. Hugging Face
+ * downloads nest quants one or two levels deep (`repo/UD-Q4_K_XL/*.gguf`).
+ */
+export const SCAN_MAX_DEPTH = 3;
+/** Folders visited per scan, so a mis-pointed directory stays cheap. */
+export const SCAN_DIR_CAP = 500;
 /** Stderr-only tail carried on the `llamacpp_exited` push (diagnostic). */
 const STDERR_TAIL_BYTES = 4_096;
 
@@ -71,7 +79,18 @@ export interface LlamaServerExecutorOptions {
   spawnFn?: (cmd: string, args: string[], o: object) => MinimalChildProcess;
   /** Timestamp source for startedAt/lastExitAt; defaults to Date.now. */
   nowMs?: () => number;
+  /**
+   * After the hard kill, how long the stop reply waits for the child's real
+   * death before answering anyway. Defaults to {@link HARD_KILL_EXIT_WAIT_MS}.
+   */
+  hardKillWaitMs?: number;
 }
+
+/**
+ * Bound on waiting for the tree kill to land. Grace (backend: 5 s) plus this
+ * stays under the backend's 15 s stop timeout.
+ */
+export const HARD_KILL_EXIT_WAIT_MS = 5_000;
 
 interface TrackedChild {
   child: MinimalChildProcess;
@@ -86,6 +105,10 @@ interface TrackedChild {
 interface PendingStop {
   requestId: string;
   timer: NodeJS.Timeout;
+  /** True once the grace window expired and the hard kill was sent. */
+  forced: boolean;
+  /** The child this stop is about: only its own death answers it. */
+  child: MinimalChildProcess;
 }
 
 function toBuffer(chunk: Buffer | string): Buffer {
@@ -108,6 +131,7 @@ function appendRingBuffer(current: Buffer, chunk: Buffer, maxBytes: number): Buf
 export function createLlamaServerExecutor(options: LlamaServerExecutorOptions): LlamaServerExecutor {
   const platform = options.platform ?? process.platform;
   const nowMs = options.nowMs ?? Date.now;
+  const hardKillWaitMs = options.hardKillWaitMs ?? HARD_KILL_EXIT_WAIT_MS;
   const doSpawn =
     options.spawnFn ?? ((cmd: string, args: string[], o: object) => spawn(cmd, args, o as SpawnOptions) as unknown as MinimalChildProcess);
 
@@ -118,8 +142,11 @@ export function createLlamaServerExecutor(options: LlamaServerExecutorOptions): 
   let stderrTail: Buffer = Buffer.alloc(0);
   let lastExitCode: number | null = null;
   let lastExitAt: number | null = null;
-  /** Set when our stop/disconnect initiated the death of the tracked child. */
-  let terminatedByAgent = false;
+  /**
+   * Children whose death our stop/disconnect initiated. Per child, so a late
+   * death of a dropped child never marks or answers for a newer one.
+   */
+  const killedByAgent = new WeakSet<MinimalChildProcess>();
 
   function spawnKiller(args: string[]): void {
     // Same seam as the child itself: argv-array, shell-free, hidden window.
@@ -151,9 +178,10 @@ export function createLlamaServerExecutor(options: LlamaServerExecutorOptions): 
       respond({ type: 'llamacpp_scan_response', requestId: msg.requestId, ok: false, error: 'dir must be an absolute path' });
       return;
     }
-    let dirents: fs.Dirent[];
+    // The root must be readable; unreadable SUBfolders are skipped silently.
+    let rootDirents: fs.Dirent[];
     try {
-      dirents = fs.readdirSync(msg.dir, { withFileTypes: true });
+      rootDirents = fs.readdirSync(msg.dir, { withFileTypes: true });
     } catch (error) {
       respond({
         type: 'llamacpp_scan_response',
@@ -163,27 +191,57 @@ export function createLlamaServerExecutor(options: LlamaServerExecutorOptions): 
       });
       return;
     }
-    dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const byName = (a: fs.Dirent, b: fs.Dirent): number => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     const entries: Array<{ path: string; name: string; sizeBytes?: number }> = [];
     let truncated = false;
-    for (const dirent of dirents) {
-      if (!dirent.isFile()) continue; // non-recursive: directories/symlinks skipped
-      const name = dirent.name;
-      const lower = name.toLowerCase();
-      if (!lower.endsWith('.gguf')) continue;
-      if (lower.startsWith('mmproj')) continue;
-      if (entries.length >= SCAN_ENTRY_CAP) {
-        truncated = true;
-        break;
+    let visitedDirs = 0;
+    // Breadth-first, depth-bounded, name-sorted: deterministic output. Files
+    // of a folder come before its subfolders. Symlinks and dot-folders are
+    // never followed. Vision projectors (`mmproj*.gguf`) are listed too: the
+    // backend pairs them with the models they serve instead of offering them
+    // as models.
+    const queue: Array<{ dir: string; depth: number; dirents: fs.Dirent[] | null }> = [
+      { dir: msg.dir, depth: 0, dirents: rootDirents },
+    ];
+    scan: while (queue.length > 0) {
+      const current = queue.shift()!;
+      let dirents = current.dirents;
+      if (!dirents) {
+        if (visitedDirs >= SCAN_DIR_CAP) {
+          truncated = true;
+          break;
+        }
+        try {
+          dirents = fs.readdirSync(current.dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
       }
-      const fullPath = path.join(msg.dir, name);
-      let sizeBytes: number | undefined;
-      try {
-        sizeBytes = fs.statSync(fullPath).size;
-      } catch {
-        /* entry stays listed without a size */
+      visitedDirs += 1;
+      dirents.sort(byName);
+      for (const dirent of dirents) {
+        if (!dirent.isFile()) continue;
+        const name = dirent.name;
+        if (!name.toLowerCase().endsWith('.gguf')) continue;
+        if (entries.length >= SCAN_ENTRY_CAP) {
+          truncated = true;
+          break scan;
+        }
+        const fullPath = path.join(current.dir, name);
+        let sizeBytes: number | undefined;
+        try {
+          sizeBytes = fs.statSync(fullPath).size;
+        } catch {
+          /* entry stays listed without a size */
+        }
+        entries.push({ path: fullPath, name, sizeBytes });
       }
-      entries.push({ path: fullPath, name, sizeBytes });
+      if (current.depth >= SCAN_MAX_DEPTH) continue;
+      for (const dirent of dirents) {
+        if (dirent.isDirectory() && !dirent.name.startsWith('.')) {
+          queue.push({ dir: path.join(current.dir, dirent.name), depth: current.depth + 1, dirents: null });
+        }
+      }
     }
     respond({ type: 'llamacpp_scan_response', requestId: msg.requestId, ok: true, entries, truncated });
   }
@@ -250,14 +308,15 @@ export function createLlamaServerExecutor(options: LlamaServerExecutorOptions): 
       exitHandled = true;
       lastExitCode = exitCode;
       lastExitAt = nowMs();
-      const wasTerminatedByAgent = terminatedByAgent;
-      terminatedByAgent = false;
+      const wasTerminatedByAgent = killedByAgent.has(child);
       if (tracked?.child === child) tracked = null; // never clobber a newer child
       // A stop that was still waiting out its grace window resolves promptly.
-      if (pendingStop) {
-        const { requestId: stopRequestId } = pendingStop;
+      // Answering only now means a status read right after the reply never
+      // sees the dying child (a restart would otherwise reuse it).
+      if (pendingStop?.child === child) {
+        const { requestId: stopRequestId, forced } = pendingStop;
         clearStopTimer();
-        options.send({ type: 'llamacpp_stop_response', requestId: stopRequestId, ok: true, forced: false });
+        options.send({ type: 'llamacpp_stop_response', requestId: stopRequestId, ok: true, forced });
       }
       const tail = stderrTail.toString('utf8');
       const payload: Extract<AgentToBackendMessage, { type: 'llamacpp_exited' }> = {
@@ -294,16 +353,16 @@ export function createLlamaServerExecutor(options: LlamaServerExecutorOptions): 
   }
 
   function beginStopSequence(msg: LlamacppStopMessage, child: MinimalChildProcess, pid: number): void {
-    let forced = false;
     const finish = (): void => {
+      const forced = pendingStop?.forced ?? false;
       pendingStop = null;
       options.send({ type: 'llamacpp_stop_response', requestId: msg.requestId, ok: true, forced });
     };
     const timer = setTimeout(() => {
       // Still alive after the grace window ⇒ escalate to the hard kill.
       const stillAlive = child.exitCode === null && child.signalCode === null;
-      if (stillAlive) {
-        forced = true;
+      if (stillAlive && pendingStop) {
+        pendingStop.forced = true;
         if (platform === 'win32') {
           spawnKiller(['/pid', String(pid), '/t', '/f']);
         } else {
@@ -313,10 +372,15 @@ export function createLlamaServerExecutor(options: LlamaServerExecutorOptions): 
             /* already gone */
           }
         }
+        // The kill is asynchronous: the child's 'close' answers this stop
+        // (see onDeath). Only a child that survives even this is answered
+        // here, still tracked, so a spawn after it refuses honestly.
+        pendingStop.timer = setTimeout(finish, hardKillWaitMs);
+        return;
       }
       finish();
     }, msg.graceMs);
-    pendingStop = { requestId: msg.requestId, timer };
+    pendingStop = { requestId: msg.requestId, timer, forced: false, child };
 
     if (platform === 'win32') {
       // Soft attempt first (may be a no-op on console apps — the named risk);
@@ -352,7 +416,7 @@ export function createLlamaServerExecutor(options: LlamaServerExecutorOptions): 
       options.send({ type: 'llamacpp_stop_response', requestId, ok: true });
       return;
     }
-    terminatedByAgent = true;
+    killedByAgent.add(tracked.child);
     beginStopSequence(msg, tracked.child, tracked.pid);
   }
 
@@ -398,7 +462,7 @@ export function createLlamaServerExecutor(options: LlamaServerExecutorOptions): 
     totalLoggedBytes = 0;
     stderrTail = Buffer.alloc(0);
     if (current) {
-      terminatedByAgent = true; // consumed by the child's own death push below
+      killedByAgent.add(current.child); // reported by the child's own death push
       if (platform === 'win32') {
         spawnKiller(['/pid', String(current.pid), '/t', '/f']);
       } else {
