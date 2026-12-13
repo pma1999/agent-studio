@@ -44,6 +44,12 @@ export interface LlamaCppKnobBag {
   ubatch?: number;
   /** Reasoning template (`--reasoning-format`); 'auto' is never emitted. */
   reasoning_format?: LlamaCppReasoningFormat;
+  /** Load the paired vision projector (`--mmproj`); absent = on when one exists. */
+  vision?: boolean;
+  /** `false` = `--no-mmproj-offload` (projector on CPU); absent = server default (GPU). */
+  mmproj_offload?: boolean;
+  /** Prompt-cache RAM ceiling in MiB (`--cache-ram`; -1 = no limit, 0 = off). */
+  cache_ram?: number;
 }
 
 export type LlamaCppKnobKey = keyof LlamaCppKnobBag;
@@ -170,6 +176,9 @@ const KNOB_ORDER: LlamaCppKnobKey[] = [
   'device',
   'reasoning_format',
   'mtp',
+  'vision',
+  'mmproj_offload',
+  'cache_ram',
 ];
 
 const KNOB_LABELS: Record<LlamaCppKnobKey, string> = {
@@ -189,6 +198,9 @@ const KNOB_LABELS: Record<LlamaCppKnobKey, string> = {
   flash_attn: 'Flash attention',
   parallel_slots: 'Parallel slots',
   reasoning_format: 'Reasoning format',
+  vision: 'Vision projector',
+  mmproj_offload: 'Projector on GPU',
+  cache_ram: 'Prompt cache RAM (MiB)',
 };
 
 /**
@@ -213,6 +225,9 @@ const KNOB_VALUE_TYPES: Record<LlamaCppKnobKey, 'number' | 'boolean' | 'string'>
   flash_attn: 'string',
   parallel_slots: 'number',
   reasoning_format: 'string',
+  vision: 'boolean',
+  mmproj_offload: 'boolean',
+  cache_ram: 'number',
 };
 
 /** Value-type of a knob key (optional knobs included) — editor/parse helper. */
@@ -457,6 +472,9 @@ const FLAG_BY_KEY: Partial<Record<LlamaCppKnobKey, string>> = {
   device: '--device',
   reasoning_format: '--reasoning-format',
   mtp: '--spec-draft-n-max',
+  vision: '--mmproj',
+  mmproj_offload: '--no-mmproj-offload',
+  cache_ram: '--cache-ram',
 };
 
 /**
@@ -485,8 +503,10 @@ export function deriveLaunchRows(options: {
   preset?: LlamaCppKnobOverrides | null;
   /** Preset id used in origin display, e.g. `preset:equilibrado`. */
   presetId?: string | null;
+  /** Projector paired with the previewed model by discovery (catalog), if any. */
+  mmprojPath?: string | null;
 }): LaunchKnobRow[] {
-  const { defaults, overrides, modelKey, mtpCapable, mtpActive, preset, presetId } = options;
+  const { defaults, overrides, modelKey, mtpCapable, mtpActive, preset, presetId, mmprojPath } = options;
   const effective = mergeKnobLayers(defaults, preset, overrides);
 
   return KNOB_ORDER.map((key) => {
@@ -507,7 +527,13 @@ export function deriveLaunchRows(options: {
     if (key === 'device' && effective.device !== 'cuda') {
       flag = null; // §4: --device CUDA0 only when device==='cuda'
     }
-    if (rawValue === undefined) {
+    const projectorLoads = Boolean(mmprojPath) && effective.vision !== false;
+    if (key === 'vision') {
+      // Discovery fact + knob: shown as on whenever a projector is paired.
+      flag = projectorLoads ? '--mmproj' : null;
+    } else if (key === 'mmproj_offload') {
+      flag = projectorLoads && effective.mmproj_offload === false ? '--no-mmproj-offload' : null;
+    } else if (rawValue === undefined) {
       flag = null; // §4 Increment 2c: OPTIONAL knob unset → omitted from argv
     } else if (key === 'reasoning_format' && rawValue === 'auto') {
       flag = null; // §4 Increment 2c: 'auto' == server default → never emitted
@@ -528,10 +554,17 @@ export function deriveLaunchRows(options: {
       }
     }
 
+    let value = rawValue === undefined ? '—' : formatKnobValue(key, rawValue);
+    if (key === 'vision') {
+      value = !mmprojPath ? 'no projector found' : projectorLoads ? 'on' : 'off';
+    } else if (key === 'mmproj_offload' && rawValue === undefined) {
+      value = projectorLoads ? 'true (server default)' : '—';
+    }
+
     return {
       key,
       label: KNOB_LABELS[key],
-      value: rawValue === undefined ? '—' : formatKnobValue(key, rawValue),
+      value,
       flag,
       origin: inertReason ? 'inert' : originBase,
       ...(inertReason ? { inertReason } : {}),
@@ -562,4 +595,76 @@ export type StartPhase = 'spawning' | 'loading' | 'ready';
 export function phaseFromStatus(status: Pick<LlamaCppStatus, 'running' | 'healthy'> | null): StartPhase {
   if (!status || !status.running) return 'spawning';
   return status.healthy ? 'ready' : 'loading';
+}
+
+// --- Recommended per-model profiles ------------------------------------------
+
+/**
+ * A launch + sampling profile measured for a specific model family. Applying
+ * one writes ordinary per-model rows (`llamacpp_model_overrides[key]` and
+ * `llamacpp_model_sampling[key]`), so everything stays visible and editable.
+ */
+export interface LlamaCppRecommendedProfile {
+  id: string;
+  /** Model family shown in the UI. */
+  label: string;
+  /** Matches scanned model keys (file names minus `.gguf`). */
+  match: RegExp;
+  /** What the numbers were measured on and why they look like this. */
+  note: string;
+  knobs: LlamaCppKnobOverrides;
+  sampling: LlamaCppSamplingOverride;
+}
+
+export const LLAMACPP_RECOMMENDED_PROFILES: readonly LlamaCppRecommendedProfile[] = Object.freeze([
+  {
+    id: 'qwen4-35b-a3b',
+    label: 'Qwen4-35B-A3B',
+    match: /qwen4-35b-a3b/i,
+    note:
+      'Medido en RTX 4060 Ti 8 GB + 32 GB RAM (UD-Q4_K_XL): ~40 tok/s y ~950 tok/s de prefill con 128K de contexto. '
+      + 'Todos los expertos MoE en RAM y el resto en GPU; KV q8_0; proyector de visión apagado porque el chat no '
+      + 'envía imágenes y ahorra ~0,9 GB de RAM (si lo activas, corre en CPU para no quitar VRAM al contexto); '
+      + 'razonamiento sin tope (usa el nivel low/high/xhigh para dosificarlo); MTP apagado porque no aceleraba; '
+      + 'sampling oficial del modo thinking.',
+    knobs: {
+      ctx: 131072,
+      n_cpu_moe: 99,
+      gpu_layers: 'all',
+      threads: 12,
+      threads_batch: 12,
+      logical_batch: 2048,
+      ubatch: 2048,
+      cache_type_k: 'q8_0',
+      cache_type_v: 'q8_0',
+      flash_attn: 'on',
+      mtp: 0,
+      reasoning_budget: -1,
+      vision: false,
+      mmproj_offload: false,
+      cache_ram: 1024,
+    },
+    sampling: { temp: 1.0, top_p: 0.95, top_k: 20, min_p: 0, repeat_penalty: 1 },
+  },
+]);
+
+/** First recommended profile whose pattern matches the model key, if any. */
+export function recommendedProfileFor(modelKey: string | null | undefined): LlamaCppRecommendedProfile | null {
+  if (!modelKey) return null;
+  return LLAMACPP_RECOMMENDED_PROFILES.find((profile) => profile.match.test(modelKey)) ?? null;
+}
+
+/** True when the saved rows already carry every value of the profile. */
+export function profileApplied(
+  profile: LlamaCppRecommendedProfile,
+  overrides: LlamaCppKnobOverrides | undefined,
+  sampling: LlamaCppSamplingOverride | undefined,
+): boolean {
+  const knobsMatch = Object.entries(profile.knobs).every(
+    ([key, value]) => (overrides as Record<string, unknown> | undefined)?.[key] === value,
+  );
+  const samplingMatch = Object.entries(profile.sampling).every(
+    ([key, value]) => (sampling as Record<string, unknown> | undefined)?.[key] === value,
+  );
+  return knobsMatch && samplingMatch;
 }

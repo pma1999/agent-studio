@@ -316,7 +316,7 @@ try {
       assert.equal(entry.contextLength, null);
       assert.deepEqual(entry.pricing, { rates: { input: 0, output: 0 }, source: 'local' });
       assert.equal(entry.reasoning.status, 'unknown', 'not loaded: no /props to read');
-      assert.deepEqual(entry.llamacpp, { path: 'C:\\models\\Qwen3-Test.gguf', sizeBytes: 1234, shards: 1, mtpCapable: false, loaded: false });
+      assert.deepEqual(entry.llamacpp, { path: 'C:\\models\\Qwen3-Test.gguf', sizeBytes: 1234, shards: 1, mtpCapable: false, mmprojPath: null, loaded: false });
     });
 
     const before = connection!.sent.filter((m) => m.type === 'llamacpp_scan_request').length;

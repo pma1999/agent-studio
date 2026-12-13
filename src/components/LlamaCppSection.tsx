@@ -35,6 +35,8 @@ import {
   parseLlamaCppPresetsRow,
   parseLlamaCppSamplingRow,
   phaseFromStatus,
+  profileApplied,
+  recommendedProfileFor,
   samplingValidationError,
   type LlamaCppKnobBag,
   type LlamaCppKnobKey,
@@ -90,6 +92,23 @@ const OPTIONAL_NUMERIC_KNOBS: Array<{ key: 'logical_batch' | 'ubatch'; label: st
 ];
 
 const REASONING_BUDGET_OPTIONS = [-1, 0, 512, 1024, 2048, 4096, 8192];
+
+/** Multimodal tri-state knobs: blank = unset (inherit / server default). */
+const TRISTATE_KNOBS: Array<{ key: 'vision' | 'mmproj_offload'; label: string; on: string; off: string; unset: string }> = [
+  { key: 'vision', label: 'Vision projector (mmproj)', on: 'on', off: 'off', unset: 'auto (on when found)' },
+  { key: 'mmproj_offload', label: 'Projector runs on', on: 'GPU', off: 'CPU (saves VRAM)', unset: 'server default (GPU)' },
+];
+
+const SELECT_STYLE: React.CSSProperties = {
+  width: '100%',
+  padding: '7px 10px',
+  borderRadius: 'var(--radius-sm)',
+  border: '1px solid var(--border)',
+  background: 'var(--bg-surface)',
+  color: 'var(--text-primary)',
+  fontFamily: 'var(--font-mono)',
+  fontSize: '0.8125rem',
+};
 
 /** Sampling editor fields — labels pinned by the task brief. */
 const SAMPLING_FIELDS: Array<{ key: keyof LlamaCppSampling; label: string }> = [
@@ -176,7 +195,10 @@ export function LlamaCppSection() {
   const [logsError, setLogsError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
-  useEffect(() => () => { mountedRef.current = false; }, []);
+  useEffect(() => {
+    mountedRef.current = true; // StrictMode re-runs effects: re-arm after the dev-only unmount/remount
+    return () => { mountedRef.current = false; };
+  }, []);
 
   // Local models come from the shared catalog, with their file details.
   const catalog = useProviderCatalog('llamacpp')?.models ?? [];
@@ -574,6 +596,25 @@ export function LlamaCppSection() {
     });
   }, []);
 
+  // Tri-state booleans and cache_ram: blank = UNSET (key deleted from the row).
+  const updateOptionalDefault = useCallback((key: 'vision' | 'mmproj_offload' | 'cache_ram', raw: string) => {
+    setDefaults((prev) => {
+      const next = { ...prev } as LlamaCppKnobBag;
+      if (raw.trim() === '') {
+        delete next[key];
+        return next;
+      }
+      if (key === 'cache_ram') {
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < -1) return prev;
+        next.cache_ram = n;
+      } else {
+        next[key] = raw === 'true';
+      }
+      return next;
+    });
+  }, []);
+
   const updateDefaultReasoningFormat = useCallback((raw: string) => {
     setDefaults((prev) => {
       const next = { ...prev } as LlamaCppKnobBag;
@@ -616,6 +657,38 @@ export function LlamaCppSection() {
       return next;
     });
   }, []);
+
+  // --- Recommended profiles -------------------------------------------------
+  const [profileSaving, setProfileSaving] = useState<string | null>(null);
+  const [profileNotice, setProfileNotice] = useState<Notice | null>(null);
+
+  /** Writes the profile into this model's override + sampling rows and saves both. */
+  const applyRecommendedProfile = async (modelKey: string) => {
+    const profile = recommendedProfileFor(modelKey);
+    if (!profile || profileSaving) return;
+    const nextOverrides: OverridesRecord = { ...overrides, [modelKey]: { ...(overrides[modelKey] ?? {}), ...profile.knobs } };
+    const nextSampling: ModelSamplingRecord = {
+      ...modelSampling,
+      [modelKey]: { ...(modelSampling[modelKey] ?? {}), ...profile.sampling },
+    };
+    setProfileSaving(modelKey);
+    setProfileNotice(null);
+    try {
+      await llamacppApi.config({ overrides: nextOverrides, modelSampling: nextSampling });
+      if (!mountedRef.current) return;
+      setOverrides(nextOverrides);
+      setModelSampling(nextSampling);
+      setOverrideKey(modelKey);
+      setProfileNotice({ ok: true, text: `Perfil ${profile.label} guardado para ${modelKey}. Se aplica en el próximo arranque (Start o al chatear).` });
+      fireStatusChanged();
+      void refreshStatus(); // pendingRestart flips when this model is already running
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setProfileNotice({ ok: false, text: err instanceof Error ? err.message : 'No se pudo guardar el perfil' });
+    } finally {
+      if (mountedRef.current) setProfileSaving(null);
+    }
+  };
 
   // --- Start / Stop --------------------------------------------------------
   const effectiveStartKey = startKey || status?.modelKey || catalog[0]?.upstreamId || '';
@@ -725,6 +798,7 @@ export function LlamaCppSection() {
   // Preview target: the recorded launch (running OR last-stopped instance).
   const previewKey = status?.modelKey ?? null;
   const previewMtpCapable = previewKey ? (catalogByKey.get(previewKey)?.llamacpp?.mtpCapable ?? null) : null;
+  const previewMmproj = previewKey ? (catalogByKey.get(previewKey)?.llamacpp?.mmprojPath ?? null) : null;
   const previewRows = useMemo(
     () => deriveLaunchRows({
       defaults,
@@ -734,8 +808,18 @@ export function LlamaCppSection() {
       mtpActive: status?.mtpActive ?? null,
       preset: presets[activePreset] ?? {},
       presetId: activePreset,
+      mmprojPath: previewMmproj,
     }),
-    [defaults, overrides, previewKey, previewMtpCapable, status?.mtpActive, presets, activePreset]
+    [defaults, overrides, previewKey, previewMtpCapable, status?.mtpActive, presets, activePreset, previewMmproj]
+  );
+
+  // Scanned models with a measured profile, and whether it is already saved.
+  const profileTargets = useMemo(
+    () => catalog
+      .map((m) => ({ key: m.upstreamId, profile: recommendedProfileFor(m.upstreamId) }))
+      .filter((t): t is { key: string; profile: NonNullable<ReturnType<typeof recommendedProfileFor>> } => t.profile !== null)
+      .map((t) => ({ ...t, applied: profileApplied(t.profile, overrides[t.key], modelSampling[t.key]) })),
+    [catalog, overrides, modelSampling]
   );
 
   const overrideKeys = useMemo(
@@ -815,6 +899,10 @@ export function LlamaCppSection() {
         placeholder="C:\\llama\\models"
         style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8125rem' }}
       />
+      <div style={{ fontSize: '0.6875rem', color: 'var(--text-muted)', marginTop: '-8px', lineHeight: 1.5 }}>
+        Subfolders are scanned too (up to 3 levels), so a Hugging Face download folder works as-is.
+        A <code>mmproj-*.gguf</code> next to a model — or one folder up — is loaded automatically for image input.
+      </div>
       <div style={knobGridStyle()}>
         <Input
           label="Server port"
@@ -981,6 +1069,74 @@ export function LlamaCppSection() {
           )}
         </div>
       </div>
+
+      {/* Recommended per-model profiles (measured launch + sampling) */}
+      {profileTargets.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          {profileTargets.map(({ key, profile, applied }) => (
+            <div
+              key={key}
+              style={{
+                display: 'flex', flexDirection: 'column', gap: '6px',
+                padding: '10px 12px',
+                borderRadius: 'var(--radius-sm)',
+                border: `1px solid ${LLAMACPP_ACCENT}40`,
+                background: `${LLAMACPP_ACCENT}0d`,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--text-primary)' }}>
+                  Perfil recomendado · {profile.label}
+                </span>
+                <code style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{key}</code>
+                {applied && (
+                  <span style={{ fontSize: '0.75rem', color: 'var(--success)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <CheckCircle size={12} /> aplicado
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>{profile.note}</div>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <Button
+                  variant={applied ? 'secondary' : 'primary'}
+                  size="sm"
+                  onClick={() => void applyRecommendedProfile(key)}
+                  loading={profileSaving === key}
+                  aria-label={`Aplicar el perfil recomendado a ${key}`}
+                >
+                  {applied ? 'Volver a aplicar perfil' : 'Aplicar perfil recomendado'}
+                </Button>
+                {(() => {
+                  // An explicit click: when this model already runs with stale
+                  // launch args, "Arrancar" would just reuse it — restart instead.
+                  const needsRestart = !!(status?.running && status.modelKey === key && status.pendingRestart);
+                  return (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setStartKey(key);
+                        void (needsRestart ? handleRestartApply() : handleStart(key));
+                      }}
+                      disabled={starting || stopping || applyingRestart}
+                      loading={applyingRestart && status?.modelKey === key}
+                      aria-label={needsRestart ? `Reiniciar ${key} para aplicar los cambios` : `Arrancar ${key}`}
+                    >
+                      <Play size={12} /> {needsRestart ? 'Reiniciar' : 'Arrancar'}
+                    </Button>
+                  );
+                })()}
+              </div>
+            </div>
+          ))}
+          {profileNotice && (
+            <span style={{ fontSize: '0.75rem', color: profileNotice.ok ? 'var(--success)' : 'var(--error)', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              {profileNotice.ok ? <CheckCircle size={12} /> : <AlertTriangle size={12} />}
+              {profileNotice.text}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Start / Stop */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -1660,6 +1816,31 @@ export function LlamaCppSection() {
             />
             <span>mmap load mode</span>
           </label>
+          {TRISTATE_KNOBS.map(({ key, label, on, off, unset }) => (
+            <div key={key}>
+              <label className="form-field-label">{label}</label>
+              <select
+                value={defaults[key] === undefined ? '' : defaults[key] ? 'true' : 'false'}
+                onChange={(e) => updateOptionalDefault(key, e.target.value)}
+                aria-label={`Default ${label}`}
+                style={SELECT_STYLE}
+              >
+                <option value="">{unset}</option>
+                <option value="true">{on}</option>
+                <option value="false">{off}</option>
+              </select>
+            </div>
+          ))}
+          <Input
+            label="Prompt cache RAM, MiB (--cache-ram)"
+            type="number"
+            min={-1}
+            step={256}
+            placeholder="(blank = server default 8192)"
+            value={defaults.cache_ram !== undefined ? String(defaults.cache_ram) : ''}
+            onChange={(e) => updateOptionalDefault('cache_ram', e.target.value)}
+            style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8125rem' }}
+          />
         </div>
       </div>
 
@@ -1872,6 +2053,36 @@ export function LlamaCppSection() {
                 <option value="false">none (RAM load)</option>
               </select>
             </div>
+            {TRISTATE_KNOBS.map(({ key, label, on, off }) => (
+              <div key={key}>
+                <label className="form-field-label">{label}</label>
+                <select
+                  value={activeOverrideRow[key] === undefined ? '' : activeOverrideRow[key] ? 'true' : 'false'}
+                  onChange={(e) => updateOverride(overrideKey, key, e.target.value)}
+                  aria-label={`Override ${label} for ${overrideKey}`}
+                  style={SELECT_STYLE}
+                >
+                  <option value="">inherit ({inheritLabel(key)})</option>
+                  <option value="true">{on}</option>
+                  <option value="false">{off}</option>
+                </select>
+              </div>
+            ))}
+            <Input
+              label="Prompt cache RAM, MiB"
+              type="number"
+              min={-1}
+              step={256}
+              placeholder={`inherit: ${inheritLabel('cache_ram')}`}
+              value={activeOverrideRow.cache_ram !== undefined ? String(activeOverrideRow.cache_ram) : ''}
+              onChange={(e) => updateOverride(overrideKey, 'cache_ram', e.target.value)}
+              style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8125rem' }}
+            />
+            {catalogByKey.get(overrideKey)?.llamacpp && (
+              <div style={{ gridColumn: '1 / -1', fontSize: '0.6875rem', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
+                projector: {catalogByKey.get(overrideKey)?.llamacpp?.mmprojPath ?? 'none found'}
+              </div>
+            )}
           </div>
         )}
       </div>

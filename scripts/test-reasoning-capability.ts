@@ -249,6 +249,29 @@ ok('llama.cpp: props caps decide the capability; unloaded is unknown', () => {
   assert.equal(markers.status, 'unknown');
 });
 
+ok('llama.cpp: probed reasoning_effort_levels restrict the offered levels (Qwen4 template)', () => {
+  // Shape of a real llama-server b13171 /props for Qwen4-35B-A3B: its template
+  // raises on minimal/medium/max, so offering them would 400 the request.
+  const qwen4 = llamacppReasoningFromProps({
+    chat_template: "{%- if enable_thinking is defined %}{%- set reasoning_effort = reasoning_effort if reasoning_effort is not none else 'high' %}{%- endif %}",
+    chat_template_caps: {
+      supports_reasoning_effort: true,
+      reasoning_effort_levels: ['low', 'high', 'xhigh'],
+      reasoning_effort_rejected: ['minimal', 'medium', 'max'],
+    },
+  });
+  assert.deepEqual(qwen4.levels, ['low', 'high', 'xhigh']);
+  assert.equal(qwen4.canDisable, true);
+  assert.equal(qwen4.disableVia, 'toggle', 'off goes through enable_thinking, never an unprobed none');
+  const plan = planReasoning(qwen4, { enabled: true, level: 'medium' });
+  assert.ok(plan.level !== null && qwen4.levels.includes(plan.level), `medium clamps onto a probed level (got ${plan.level})`);
+  const garbage = llamacppReasoningFromProps({
+    chat_template: '{{ enable_thinking }}',
+    chat_template_caps: { supports_reasoning_effort: true, reasoning_effort_levels: ['turbo', 7] },
+  });
+  assert.deepEqual(garbage.levels, ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'], 'unusable probe falls back to the full vocabulary');
+});
+
 // ---------------------------------------------------------------------------
 // capabilityFromControls: wire support gates published controls
 // ---------------------------------------------------------------------------

@@ -35,6 +35,8 @@ export interface LlamaCppModelDetails {
   sizeBytes: number | null;
   shards: number;
   mtpCapable: boolean;
+  /** Vision projector paired by discovery (`--mmproj`), or null. */
+  mmprojPath: string | null;
   loaded: boolean;
 }
 

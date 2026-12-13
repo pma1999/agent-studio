@@ -50,7 +50,9 @@ import {
   createThinkStreamSplitter,
   isLegacyLmStudioModel,
   mergeKnobLayers,
+  isMmprojName,
   parseKnobs,
+  pickProjectorFor,
   stripThinkBlocks,
   type LlamacppKnobs,
   type LlamacppSampling,
@@ -608,21 +610,19 @@ ok('collapseShardEntries prefers the -00001- shard even when it arrives last / o
   assert.equal(collapsed[0].shards, 3);
 });
 
-ok('collapseShardEntries matches shards case-insensitively and tolerates mmproj input', () => {
+ok('collapseShardEntries matches shards case-insensitively; mmproj is paired, never a model', () => {
   const entries: RawEntry[] = [
     { path: 'D:/m/Mix-00001-of-00002.GGUF', name: 'Mix-00001-of-00002.GGUF', sizeBytes: 2 },
     { path: 'D:/m/Mix-00002-OF-00002.gguf', name: 'Mix-00002-OF-00002.gguf', sizeBytes: 3 },
-    { path: 'D:/m/mmproj-F16.gguf', name: 'mmproj-F16.gguf', sizeBytes: 1 }, // excluded upstream; tolerated here
+    { path: 'D:/m/mmproj-F16.gguf', name: 'mmproj-F16.gguf', sizeBytes: 1 },
   ];
   const collapsed = collapseShardEntries(entries);
-  assert.equal(collapsed.length, 2);
-  const mix = collapsed.find((entry) => entry.key.startsWith('Mix'));
-  assert.ok(mix);
+  assert.equal(collapsed.length, 1, 'the projector is not offered as a model');
+  const mix = collapsed[0];
+  assert.ok(mix.key.startsWith('Mix'));
   assert.equal(mix.shards, 2, 'case-insensitive shard suffixes still group together');
-  assert.equal(mix.sizeBytes, 5);
-  const mmproj = collapsed.find((entry) => entry.key.startsWith('mmproj'));
-  assert.ok(mmproj);
-  assert.equal(mmproj.shards, 1);
+  assert.equal(mix.sizeBytes, 5, 'projector bytes are not summed into the model');
+  assert.equal(mix.mmprojPath, 'D:/m/mmproj-F16.gguf');
 });
 
 ok('collapseShardEntries flags mtp_capable via case-insensitive mtp in the name', () => {
@@ -914,5 +914,152 @@ ok('think splitter splits complete blocks and tolerates tags split across deltas
   assert.equal(stripThinkBlocks('no tags at all'), 'no tags at all');
   assert.equal(stripThinkBlocks('<think>unterminated tail'), '');
 });
+
+
+// ---------------------------------------------------------------------------
+// 11. Multimodal + memory knobs and projector discovery
+// ---------------------------------------------------------------------------
+
+{
+  const base = {
+    modelPath: 'C:\\m\\Q\\UD\\Q-00001-of-00002.gguf',
+    modelKey: 'Q-00001-of-00002',
+    port: 8712,
+    knobs: { ...LLAMACPP_DEFAULT_KNOBS, mtp: 0 },
+    mtpCapable: false,
+  };
+  const plain = buildLlamaServerArgv(base).args;
+
+  ok('LLAMACPP_DEFAULT_KNOBS does NOT carry vision / mmproj_offload / cache_ram', () => {
+    for (const key of ['vision', 'mmproj_offload', 'cache_ram']) {
+      assert.equal(key in LLAMACPP_DEFAULT_KNOBS, false, key);
+    }
+  });
+
+  ok('parseKnobs accepts the multimodal + memory knobs and rejects bad values', () => {
+    const accepted = parseKnobs({ vision: false, mmproj_offload: false, cache_ram: -1 });
+    assert.deepEqual(accepted, { ok: true, knobs: { vision: false, mmproj_offload: false, cache_ram: -1 } });
+    assert.equal(parseKnobs({ cache_ram: 0 }).ok, true, '0 disables the prompt cache');
+    assert.equal(parseKnobs({ cache_ram: -2 }).ok, false);
+    assert.equal(parseKnobs({ cache_ram: 1.5 }).ok, false);
+    assert.equal(parseKnobs({ vision: 'yes' }).ok, false);
+    assert.equal(parseKnobs({ mmproj_offload: 1 }).ok, false);
+    assert.equal(LLAMACPP_MODEL_OVERRIDES_ROW_SCHEMA.safeParse({ k: { vision: true, cache_ram: 1024 } }).success, true);
+  });
+
+  ok('buildLlamaServerArgv: no projector and no new knobs => byte-identical argv', () => {
+    assert.deepEqual(buildLlamaServerArgv({ ...base, mmprojPath: null }).args, plain);
+    assert.equal(plain.includes('--mmproj'), false);
+    assert.equal(plain.includes('--cache-ram'), false);
+  });
+
+  ok('buildLlamaServerArgv appends --mmproj (+ --no-mmproj-offload) and --cache-ram at the tail', () => {
+    const knobs = { ...base.knobs, mmproj_offload: false, cache_ram: 1024 };
+    const args = buildLlamaServerArgv({ ...base, knobs, mmprojPath: 'C:\\m\\Q\\mmproj-BF16.gguf' }).args;
+    assert.deepEqual(args.slice(0, plain.length), plain, 'every earlier flag unchanged');
+    assert.deepEqual(args.slice(plain.length), [
+      '--mmproj', 'C:\\m\\Q\\mmproj-BF16.gguf', '--no-mmproj-offload', '--cache-ram', '1024',
+    ]);
+  });
+
+  ok('buildLlamaServerArgv: vision=false drops the projector; mmproj_offload=true emits nothing extra', () => {
+    const off = buildLlamaServerArgv({ ...base, knobs: { ...base.knobs, vision: false, mmproj_offload: false }, mmprojPath: 'p.gguf' }).args;
+    assert.deepEqual(off, plain, 'no projector flags at all when vision is off');
+    const gpu = buildLlamaServerArgv({ ...base, knobs: { ...base.knobs, mmproj_offload: true }, mmprojPath: 'p.gguf' }).args;
+    assert.deepEqual(gpu.slice(plain.length), ['--mmproj', 'p.gguf']);
+    const cacheOnly = buildLlamaServerArgv({ ...base, knobs: { ...base.knobs, cache_ram: 0 } }).args;
+    assert.deepEqual(cacheOnly.slice(plain.length), ['--cache-ram', '0']);
+  });
+
+  ok('isMmprojName matches mmproj*.gguf case-insensitively only', () => {
+    assert.equal(isMmprojName('mmproj-BF16.gguf'), true);
+    assert.equal(isMmprojName('MMPROJ-F16.GGUF'), true);
+    assert.equal(isMmprojName('model-mmproj.gguf'), false);
+    assert.equal(isMmprojName('mmproj-notes.txt'), false);
+  });
+
+  ok('pickProjectorFor: own folder beats the parent; BF16 > F16 > F32 inside a folder', () => {
+    const projectors = [
+      { path: 'C:\\m\\Q\\mmproj-F32.gguf', name: 'mmproj-F32.gguf' },
+      { path: 'C:\\m\\Q\\mmproj-F16.gguf', name: 'mmproj-F16.gguf' },
+      { path: 'C:\\m\\Q\\mmproj-BF16.gguf', name: 'mmproj-BF16.gguf' },
+      { path: 'C:\\m\\Q\\UD\\mmproj-own-F16.gguf', name: 'mmproj-own-F16.gguf' },
+    ];
+    assert.equal(pickProjectorFor('C:\\m\\Q\\UD\\Q-00001-of-00002.gguf', projectors), 'C:\\m\\Q\\UD\\mmproj-own-F16.gguf');
+    assert.equal(pickProjectorFor('C:\\m\\Q\\UD\\Q-00001-of-00002.gguf', projectors.slice(0, 3)), 'C:\\m\\Q\\mmproj-BF16.gguf');
+    assert.equal(pickProjectorFor('C:\\m\\Q\\x.gguf', projectors.slice(0, 2)), 'C:\\m\\Q\\mmproj-F16.gguf');
+    assert.equal(pickProjectorFor('C:\\other\\x.gguf', projectors), undefined, 'no projector two levels away');
+    assert.equal(pickProjectorFor('/srv/m/q/x.gguf', [{ path: '/srv/m/mmproj.gguf', name: 'mmproj.gguf' }]), '/srv/m/mmproj.gguf');
+  });
+
+  ok('collapseShardEntries: Hugging Face layout => one model, shards per folder, projector paired', () => {
+    const collapsed = collapseShardEntries([
+      { path: 'C:\\m\\top.gguf', name: 'top.gguf', sizeBytes: 1 },
+      { path: 'C:\\m\\Qwen4\\mmproj-BF16.gguf', name: 'mmproj-BF16.gguf', sizeBytes: 9 },
+      { path: 'C:\\m\\Qwen4\\UD-Q4\\Qwen4-UD-Q4-00001-of-00002.gguf', name: 'Qwen4-UD-Q4-00001-of-00002.gguf', sizeBytes: 20 },
+      { path: 'C:\\m\\Qwen4\\UD-Q4\\Qwen4-UD-Q4-00002-of-00002.gguf', name: 'Qwen4-UD-Q4-00002-of-00002.gguf', sizeBytes: 10 },
+    ]);
+    assert.deepEqual(collapsed, [
+      { key: 'top', path: 'C:\\m\\top.gguf', sizeBytes: 1, shards: 1, mtpCapable: false },
+      {
+        key: 'Qwen4-UD-Q4-00001-of-00002',
+        path: 'C:\\m\\Qwen4\\UD-Q4\\Qwen4-UD-Q4-00001-of-00002.gguf',
+        sizeBytes: 30,
+        shards: 2,
+        mtpCapable: false,
+        mmprojPath: 'C:\\m\\Qwen4\\mmproj-BF16.gguf',
+      },
+    ]);
+  });
+
+  ok('collapseShardEntries: a shared folder pairs a projector only with the model it names', () => {
+    const projectorOf = (entries: Array<{ path: string; name: string }>) =>
+      Object.fromEntries(collapseShardEntries(entries).map((m) => [m.key, m.mmprojPath ?? null]));
+    // Flat folder, two unrelated models: the projector names its model.
+    assert.deepEqual(projectorOf([
+      { path: 'C:\\m\\a-vl.gguf', name: 'a-vl.gguf' },
+      { path: 'C:\\m\\mmproj-a-vl-f16.gguf', name: 'mmproj-a-vl-f16.gguf' },
+      { path: 'C:\\m\\llama.gguf', name: 'llama.gguf' },
+    ]), { 'a-vl': 'C:\\m\\mmproj-a-vl-f16.gguf', llama: null });
+    // A nameless projector in a folder several models share is ambiguous.
+    assert.deepEqual(projectorOf([
+      { path: 'C:\\m\\mmproj-F16.gguf', name: 'mmproj-F16.gguf' },
+      { path: 'C:\\m\\RepoA\\a.gguf', name: 'a.gguf' },
+      { path: 'C:\\m\\RepoB\\b.gguf', name: 'b.gguf' },
+    ]), { a: null, b: null });
+    // Hugging Face repo with two quant folders: the repo folder name ties the
+    // nameless projector to both quants of that model.
+    assert.deepEqual(projectorOf([
+      { path: 'C:\\m\\Qwen4-35B-A3B-GGUF\\mmproj-BF16.gguf', name: 'mmproj-BF16.gguf' },
+      { path: 'C:\\m\\Qwen4-35B-A3B-GGUF\\UD-Q4_K_XL\\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf', name: 'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf' },
+      { path: 'C:\\m\\Qwen4-35B-A3B-GGUF\\Q8_0\\Qwen4-35B-A3B-Q8_0.gguf', name: 'Qwen4-35B-A3B-Q8_0.gguf' },
+    ]), {
+      'Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002': 'C:\\m\\Qwen4-35B-A3B-GGUF\\mmproj-BF16.gguf',
+      'Qwen4-35B-A3B-Q8_0': 'C:\\m\\Qwen4-35B-A3B-GGUF\\mmproj-BF16.gguf',
+    });
+    // Unsloth-style flat repo folder: both quants share the nameless projector.
+    assert.deepEqual(projectorOf([
+      { path: 'C:\\m\\gemma-9-it-GGUF\\gemma-9-it-Q4_K_M.gguf', name: 'gemma-9-it-Q4_K_M.gguf' },
+      { path: 'C:\\m\\gemma-9-it-GGUF\\gemma-9-it-Q8_0.gguf', name: 'gemma-9-it-Q8_0.gguf' },
+      { path: 'C:\\m\\gemma-9-it-GGUF\\mmproj-F16.gguf', name: 'mmproj-F16.gguf' },
+    ]), {
+      'gemma-9-it-Q4_K_M': 'C:\\m\\gemma-9-it-GGUF\\mmproj-F16.gguf',
+      'gemma-9-it-Q8_0': 'C:\\m\\gemma-9-it-GGUF\\mmproj-F16.gguf',
+    });
+  });
+
+  ok('collapseShardEntries: same shard prefix in two folders never merges; duplicate keys keep the first', () => {
+    const collapsed = collapseShardEntries([
+      { path: 'D:/a/S-00001-of-00002.gguf', name: 'S-00001-of-00002.gguf', sizeBytes: 1 },
+      { path: 'D:/a/S-00002-of-00002.gguf', name: 'S-00002-of-00002.gguf', sizeBytes: 1 },
+      { path: 'D:/b/S-00001-of-00002.gguf', name: 'S-00001-of-00002.gguf', sizeBytes: 5 },
+      { path: 'D:/b/S-00002-of-00002.gguf', name: 'S-00002-of-00002.gguf', sizeBytes: 5 },
+    ]);
+    assert.equal(collapsed.length, 1, 'llamacpp:<key> stays unambiguous');
+    assert.equal(collapsed[0].path, 'D:/a/S-00001-of-00002.gguf');
+    assert.equal(collapsed[0].sizeBytes, 2, 'folder b shards were not summed into folder a');
+    assert.equal(collapsed[0].shards, 2);
+  });
+}
 
 console.log(`llamacpp provider tests passed (${checks} checks)`);
