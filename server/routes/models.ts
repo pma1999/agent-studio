@@ -4,7 +4,15 @@ import { AuthRequest } from '../middleware/auth.js';
 import db from '../db.js';
 import { getSettingValue } from './settings.js';
 import { normalizeOpenRouterEndpoints } from '../providerRouting.js';
-import { ABLITERATION_BASE_URL, ARNICT_BASE_URL, DEEPSEEK_BASE_URL, OPENCODE_GO_CHAT_COMPLETIONS_URL, OPENCODE_GO_USER_AGENT, OPENCODE_GO_VALIDATE_MODEL } from '../providers/index.js';
+import {
+  ABLITERATION_BASE_URL,
+  ARNICT_BASE_URL,
+  DEEPSEEK_BASE_URL,
+  OPENCODE_GO_CHAT_COMPLETIONS_URL,
+  OPENCODE_GO_USER_AGENT,
+  OPENCODE_GO_VALIDATE_MODEL,
+  mapUpstreamErrorStatus,
+} from '../providers/index.js';
 import {
   LLAMACPP_ACTIVE_PRESET_SCHEMA,
   LLAMACPP_CANONICAL_PRESETS,
@@ -110,8 +118,10 @@ router.get('/openrouter/endpoints', async (req: AuthRequest, res: Response) => {
 
     if (!response.ok) {
       const errorText = await response.text().catch(() => '');
-      return res.status(response.status).json({
-        error: errorText || `Failed to fetch OpenRouter endpoints: ${response.statusText}`,
+      return res.status(mapUpstreamErrorStatus(response.status)).json({
+        error: response.status === 401
+          ? 'Invalid OpenRouter API key'
+          : errorText || `Failed to fetch OpenRouter endpoints: ${response.statusText}`,
       });
     }
 
@@ -145,10 +155,11 @@ router.get('/deepseek/validate', async (req: AuthRequest, res: Response) => {
 
     if (!response.ok) {
       const errorText = await response.text().catch(() => '');
-      const status = response.status === 401 || response.status === 403 ? 401 : response.status;
-      return res.status(status).json({
+      return res.status(mapUpstreamErrorStatus(response.status)).json({
         ok: false,
-        error: status === 401 ? 'Invalid DeepSeek API key' : errorText || `DeepSeek error (${response.status})`,
+        error: response.status === 401
+          ? 'Invalid DeepSeek API key'
+          : errorText || `DeepSeek error (${response.status})`,
       });
     }
 
@@ -190,8 +201,8 @@ router.get('/abliteration/validate', async (req: AuthRequest, res: Response) => 
         error?: { code?: unknown; message?: unknown };
       };
       const code = typeof errJson.error?.code === 'string' ? errJson.error.code : '';
-      if (code === 'missing_api_key' || code === 'invalid_api_key') {
-        return res.status(401).json({ ok: false, error: 'Invalid Abliteration API key' });
+      if (response.status === 401 || code === 'missing_api_key' || code === 'invalid_api_key') {
+        return res.status(422).json({ ok: false, error: 'Invalid Abliteration API key' });
       }
       if (response.status === 402 || code === 'billing_error') {
         return res.status(402).json({
@@ -203,7 +214,7 @@ router.get('/abliteration/validate', async (req: AuthRequest, res: Response) => 
         typeof errJson.error?.message === 'string' && errJson.error.message
           ? errJson.error.message
           : `Abliteration error (${response.status})`;
-      return res.status(response.status).json({ ok: false, error: message });
+      return res.status(mapUpstreamErrorStatus(response.status)).json({ ok: false, error: message });
     }
 
     const json = (await response.json().catch(() => ({}))) as {
@@ -272,20 +283,20 @@ router.get('/opencodego/validate', async (req: AuthRequest, res: Response) => {
         || code === 'AuthError'
         || /invalid api key/i.test(message)
       ) {
-        return res.status(401).json({
+        return res.status(422).json({
           ok: false,
           error: 'Invalid OpenCode Go API key. Check your key in Settings → OpenCode Go.',
         });
       }
       if (response.status === 402 || response.status === 429) {
-        return res.status(response.status).json({
+        return res.status(mapUpstreamErrorStatus(response.status)).json({
           ok: false,
           error:
             'OpenCode Go usage limit reached for this model. Check usage in the OpenCode console (https://opencode.ai/docs/go/) or enable the Zen-balance fallback there.',
         });
       }
       const detail = message || (raw ? raw.slice(0, 300) : '');
-      return res.status(response.status).json({
+      return res.status(mapUpstreamErrorStatus(response.status)).json({
         ok: false,
         error: detail
           ? `OpenCode Go error (${response.status}): ${detail}`
@@ -327,7 +338,7 @@ router.get('/arnict/validate', async (req: AuthRequest, res: Response) => {
           ? errJson.error.message
           : '';
       if (response.status === 401 || code === 'invalid_api_key') {
-        return res.status(401).json({ ok: false, error: 'Invalid Arnict API key' });
+        return res.status(422).json({ ok: false, error: 'Invalid Arnict API key' });
       }
       if (code === 'insufficient_quota') {
         return res.status(429).json({
@@ -355,7 +366,7 @@ router.get('/arnict/validate', async (req: AuthRequest, res: Response) => {
         });
       }
       return res
-        .status(response.status)
+        .status(mapUpstreamErrorStatus(response.status))
         .json({ ok: false, error: message || `Arnict error (${response.status})` });
     }
 

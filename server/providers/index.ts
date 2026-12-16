@@ -324,3 +324,21 @@ export const OPENCODE_GO_ANTHROPIC_VERSION = '2023-06-01';
 export function opencodeGoFormatMismatchMessage(upstream: string, detail: string): string {
   return `OpenCode Go rejected model ${upstream} on the ${detail ? `requested transport (${detail})` : 'requested transport'}. The model may need a different API format; pick one from the model list or refresh it.`;
 }
+
+/**
+ * Maps a third-party provider's non-OK HTTP status to a safe status code for
+ * Express route responses:
+ * - Upstream 401 must never be emitted as HTTP 401, which client.ts treats as
+ *   an expired AgentsLab session (`onUnauthorized` -> immediate logout).
+ * - Upstream 502/503/504 must never be forwarded verbatim, because client.ts's
+ *   `fetchWithGatewayRetry` replays those statuses up to 4 times assuming the
+ *   edge proxy answered before application code ran.
+ */
+export function mapUpstreamErrorStatus(upstreamStatus: number): number {
+  if (upstreamStatus === 401) return 422;
+  if (upstreamStatus === 502 || upstreamStatus === 503 || upstreamStatus === 504) return 500;
+  if (Number.isInteger(upstreamStatus) && upstreamStatus >= 400 && upstreamStatus <= 599) {
+    return upstreamStatus;
+  }
+  return 500;
+}

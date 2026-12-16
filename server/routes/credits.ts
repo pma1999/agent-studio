@@ -1,6 +1,7 @@
 import { Router, Response } from 'express';
 import { getSettingValue } from './settings.js';
 import { AuthRequest } from '../middleware/auth.js';
+import { mapUpstreamErrorStatus } from '../providers/index.js';
 
 const router = Router();
 
@@ -22,8 +23,12 @@ router.get('/', async (req: AuthRequest, res: Response) => {
     });
 
     if (!response.ok) {
-      const errorText = await response.text();
-      return res.status(response.status).json({ error: `OpenRouter API error: ${errorText}` });
+      const errorText = await response.text().catch(() => '');
+      return res.status(mapUpstreamErrorStatus(response.status)).json({
+        error: response.status === 401
+          ? 'Invalid OpenRouter API key'
+          : `OpenRouter API error: ${errorText}`,
+      });
     }
 
     const data = await response.json();
